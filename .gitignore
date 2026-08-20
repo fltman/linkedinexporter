@@ -28,3 +28,7 @@ exports/
 # OS
 .DS_Store
 Thumbs.db
+
+# Archive: database, media store and the browser profile holding session cookies
+archive/
+logs/
