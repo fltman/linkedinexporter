@@ -28,6 +28,7 @@ from dotenv import load_dotenv
 from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import sync_playwright
 
+from linkedin_archive import docs as archive_docs
 from linkedin_archive.db import Archive
 from linkedin_archive.importer import (import_archive, import_legacy_export,
                                         import_media_folder, link_site_archive)
@@ -541,6 +542,15 @@ def cmd_import_media(args):
     return 0
 
 
+def cmd_docs(args):
+    with Archive(args.archive) as archive:
+        target = Path(args.output) if args.output else archive.root / 'FORMAT.md'
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(archive_docs.generate(archive), encoding='utf-8')
+        print(f'Wrote {target}')
+    return 0
+
+
 def cmd_stats(args):
     with Archive(args.archive) as archive:
         stats = archive.stats()
@@ -634,6 +644,12 @@ def main():
     media.add_argument('--link-from-site', metavar='DIR',
                        help='Generated blog archive (*.html) used to map files to posts')
     media.set_defaults(func=cmd_import_media)
+
+    docs = subparsers.add_parser(
+        'docs', help='Write a format reference for other projects to consume')
+    docs.add_argument('--output', metavar='PATH',
+                      help='Where to write it (default: <archive>/FORMAT.md)')
+    docs.set_defaults(func=cmd_docs)
 
     stats = subparsers.add_parser('stats', help='Show archive contents')
     stats.set_defaults(func=cmd_stats)

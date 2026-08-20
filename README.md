@@ -107,6 +107,18 @@ only URLs has dead links. This re-visits those posts to obtain freshly signed
 URLs and downloads the bytes. Deliberately throttled — keep `--limit` small and
 spread it over days.
 
+### `docs` — format reference for other projects
+
+```bash
+./venv/bin/python linkedin_exporter.py docs
+```
+
+Writes `archive/FORMAT.md`: the layout, every table and column with its meaning,
+the conventions a consumer needs (URN aliasing, media that has no bytes, media
+that has no post), and working SQL and Python recipes. Tables and columns are
+introspected from the live database, so the reference cannot drift from the
+schema. The daily job regenerates it after each successful run.
+
 ### `stats` / `search`
 
 ```bash

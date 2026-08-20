@@ -24,6 +24,11 @@ echo "=== $(date -u +%Y-%m-%dT%H:%M:%SZ) starting catch-up ===" >> "$LOG_FILE"
 "$PYTHON" "$PROJECT_DIR/linkedin_exporter.py" export \
     --headless --max-scrolls "${MAX_SCROLLS:-15}" >> "$LOG_FILE" 2>&1
 status=$?
+# Keep the format reference's snapshot counts honest after a successful run.
+if [ $status -eq 0 ]; then
+    "$PYTHON" "$PROJECT_DIR/linkedin_exporter.py" docs >> "$LOG_FILE" 2>&1
+fi
+
 echo "=== $(date -u +%Y-%m-%dT%H:%M:%SZ) finished, exit $status ===" >> "$LOG_FILE"
 
 if [ $status -eq 2 ]; then
