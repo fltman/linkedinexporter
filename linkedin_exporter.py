@@ -13,6 +13,7 @@ the scraping footprint stays small.
 """
 
 import argparse
+import json
 import os
 import random
 import re
@@ -50,6 +51,11 @@ class ProfileLockedError(RuntimeError):
 # How far back a catch-up run re-checks past the newest post we already hold.
 # Covers posts that were published while a previous run was mid-scroll.
 CATCHUP_OVERLAP = timedelta(days=2)
+
+# LinkedIn's auth cookie. Everything else in the jar is anonymous tracking.
+AUTH_COOKIE = 'li_at'
+# How long a rescued session cookie is kept alive on disk.
+SESSION_TTL_DAYS = 180
 
 
 class LinkedInScraper:
@@ -132,12 +138,61 @@ class LinkedInScraper:
     def random_delay(self):
         time.sleep(random.uniform(self.min_delay, self.max_delay))
 
+    @property
+    def session_file(self):
+        return self.archive.root / 'session-cookies.json'
+
+    def save_session(self):
+        """Snapshot auth cookies, promoting session cookies to persistent ones.
+
+        Chromium drops session cookies when the browser exits. LinkedIn issues
+        several that way, so an unattended job that restarts the browser loses
+        the login and fails every run afterwards with nothing to show for it.
+        """
+        try:
+            cookies = [c for c in self.context.cookies()
+                       if 'linkedin' in (c.get('domain') or '')]
+        except Exception:
+            return False
+        if not any(c.get('name') == AUTH_COOKIE for c in cookies):
+            return False
+        horizon = time.time() + SESSION_TTL_DAYS * 86400
+        for cookie in cookies:
+            expires = cookie.get('expires')
+            if not expires or expires < 0 or expires < time.time():
+                cookie['expires'] = horizon
+        self.session_file.write_text(json.dumps(cookies, indent=2))
+        os.chmod(self.session_file, 0o600)
+        return True
+
+    def restore_session(self) -> bool:
+        """Re-inject saved cookies when the profile has lost the auth cookie."""
+        if not self.session_file.is_file():
+            return False
+        try:
+            saved = json.loads(self.session_file.read_text())
+        except (OSError, ValueError):
+            return False
+        live = {c.get('name') for c in self.context.cookies()
+                if 'linkedin' in (c.get('domain') or '')}
+        if AUTH_COOKIE in live:
+            return False
+        try:
+            self.context.add_cookies(saved)
+        except Exception:
+            return False
+        return True
+
     def logged_in(self) -> bool:
         """Check session validity by loading the feed and inspecting the URL."""
+        self.restore_session()
         self.page.goto('https://www.linkedin.com/feed/',
                        wait_until='domcontentloaded', timeout=60000)
         time.sleep(2)
-        return not any(marker in self.page.url for marker in LOGGED_OUT_MARKERS)
+        if any(marker in self.page.url for marker in LOGGED_OUT_MARKERS):
+            return False
+        self.save_session()
+        return True
 
     def activity_url(self) -> str:
         if self.profile_url:
@@ -418,6 +473,8 @@ def cmd_login(args):
                 input()
                 if scraper.logged_in():
                     print(f'Session stored in {scraper.profile_dir}')
+                    if scraper.session_file.is_file():
+                        print(f'Auth cookies snapshotted to {scraper.session_file}')
                     return 0
                 print('Still not logged in - nothing was saved.')
                 return 1
