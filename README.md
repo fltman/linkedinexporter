@@ -70,7 +70,11 @@ limit, or five scrolls with nothing new.
 Exit codes: **2** = session expired, run `login` again. **3** = another run
 already holds the browser profile; close that Chromium window. A lock left by a
 crashed run is detected and cleared automatically, so the scheduled job cannot
-be wedged permanently by one bad exit.
+be wedged permanently by one bad exit. **4** = the run recognised no posts at
+all, not even ones already held. A healthy catch-up always re-sees the newest
+post in the database, so this means the activity URL is wrong (set
+`LINKEDIN_PROFILE`; the `/in/me/` alias no longer lists posts) or LinkedIn has
+changed its markup again.
 
 ### `import-archive` / `import-export` — load older archives
 
@@ -141,7 +145,8 @@ covers post text and article bodies, and accepts FTS5 syntax (`AND`, `OR`,
 
 Runs daily at 08:20 plus up to 45 minutes of random jitter, so runs never land
 on the same clock minute. Output goes to `logs/catchup-YYYY-MM.log`. If the
-session expires, you get a macOS notification instead of a silent failure.
+session expires, or a run recognises no posts at all, you get a macOS
+notification instead of a silent failure.
 
 Tune via the wrapper's environment: `MAX_SCROLLS` (default 15), `NO_JITTER=1`.
 

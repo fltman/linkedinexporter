@@ -36,6 +36,8 @@ if [ $status -eq 2 ]; then
 elif [ $status -eq 3 ]; then
     # A live browser holds the profile; a stale lock is cleared automatically.
     notify "Skipped: browser profile in use. Close the Chromium window."
+elif [ $status -eq 4 ]; then
+    notify "No posts recognised - wrong profile URL or LinkedIn changed its page. See logs/"
 elif [ $status -ne 0 ]; then
     notify "Catch-up failed (exit $status) - see logs/"
 fi

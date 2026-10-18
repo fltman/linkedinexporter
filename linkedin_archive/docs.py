@@ -84,7 +84,7 @@ COLUMN_NOTES = {
         'mode': '`export` or `backfill`.', 'since': 'Cutoff applied, if any.',
         'posts_new': 'Posts inserted.', 'posts_seen': 'Posts already held.',
         'media_new': 'Media files stored.', 'media_failed': 'Media fetches that failed.',
-        'status': '`ok`, `login-required`, `profile-locked`, `interrupted`, `error`.',
+        'status': '`ok`, `login-required`, `profile-locked`, `nothing-seen`, `interrupted`, `error`.',
         'notes': 'Why the run stopped.',
     },
 }

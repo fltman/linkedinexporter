@@ -43,6 +43,22 @@ ACTIVITY_URL = 'https://www.linkedin.com/feed/update/{urn}/'
 LOGGED_OUT_MARKERS = ('/login', '/authwall', '/checkpoint', '/uas/login', 'linkedin.com/signup')
 EXIT_LOGIN_REQUIRED = 2
 EXIT_PROFILE_LOCKED = 3
+# A run that recognised no posts at all, not even old ones. A healthy catch-up
+# always re-sees the newest post it holds, so this means the page is wrong or
+# LinkedIn changed its markup - not "nothing new today".
+EXIT_NOTHING_SEEN = 4
+
+# LinkedIn's feed markup since October 2026 has hashed class names and no
+# data-urn. What survived are accessibility labels, test ids and links.
+POST_MENU_RE = re.compile(r'^Open control menu for post by (.+)$')
+# The permalink names the activity itself (for a repost, the repost) but only
+# some posts carry it. Own posts always carry the analytics link, which names
+# the original post. Reposts of other people's posts carry neither and are
+# skipped: without a URN they can neither be dated nor deduplicated.
+POST_URN_LINKS = (re.compile(r'/feed/update/(urn:li:activity:\d+)'),
+                  re.compile(r'/analytics/post-summary/(urn:li:activity:\d+)'))
+POST_TIME_RE = re.compile(r'^(\d+(s|m|h|d|w|mo|yr)|[A-Z][a-z]{2} \d{1,2}(, \d{4})?)( • Edited)?$')
+REPOST_RE = re.compile(r'^\s*reposted this\s*$')
 
 
 class ProfileLockedError(RuntimeError):
@@ -77,6 +93,7 @@ class LinkedInScraper:
         self.page = None
         self.known_urns = archive.known_urns()
         self.seen_this_run = set()
+        self.urns_visible = set()
         self.posts_new = 0
         self.posts_seen = 0
         self.media_new = 0
@@ -205,17 +222,16 @@ class LinkedInScraper:
         return f'{base}/recent-activity/all/'
 
     def expand_see_more(self):
-        for selector in ('button[aria-label*="see more"]',
-                         'button.feed-shared-inline-show-more-text__see-more-less-toggle',
-                         'button:has-text("…see more")'):
+        try:
+            buttons = self.page.query_selector_all(
+                'button[data-testid="expandable-text-button"]:has-text("more")')
+        except Exception:
+            return
+        for button in buttons:
             try:
-                for button in self.page.query_selector_all(selector):
-                    try:
-                        if button.is_visible():
-                            button.click(timeout=2000)
-                            time.sleep(0.15)
-                    except Exception:
-                        continue
+                if button.is_visible():
+                    button.click(timeout=2000)
+                    time.sleep(0.15)
             except Exception:
                 continue
 
@@ -260,37 +276,32 @@ class LinkedInScraper:
 
     @staticmethod
     def parse_post(container) -> Optional[dict]:
-        """Pull one post's fields out of its feed container."""
-        urn = container.get('data-urn', '')
-        if 'urn:li:activity:' not in urn:
-            nested = container.find(attrs={'data-urn': re.compile(r'urn:li:activity:')})
-            urn = nested.get('data-urn', '') if nested else ''
+        """Pull one post's fields out of its feed list item."""
+        urn = ''
+        for pattern in POST_URN_LINKS:
+            link = container.find('a', href=pattern)
+            if link:
+                urn = pattern.search(link['href']).group(1)
+                break
         if not urn:
             return None
 
         text = ''
-        for tag, pattern in (('div', re.compile(r'update-components-text')),
-                             ('span', re.compile(r'break-words')),
-                             ('div', re.compile(r'feed-shared-text'))):
-            element = container.find(tag, class_=pattern)
-            if element:
-                text = clean_text(element.get_text(separator=' ', strip=True))
-                break
+        box = container.find(attrs={'data-testid': 'expandable-text-box'})
+        if box:
+            # The "…more" toggle sits inside the text box; keep it out.
+            text = clean_text(' '.join(s for s in box.find_all(string=True)
+                                       if not s.find_parent('button')))
 
-        def hidden_text(class_pattern):
-            holder = container.find('span', class_=re.compile(class_pattern))
-            if not holder:
-                return ''
-            hidden = holder.find('span', class_='visually-hidden')
-            return clean_text(hidden.get_text()) if hidden else ''
-
-        author = hidden_text(r'update-components-actor__title').split('•')[0].strip()
-        timestamp_raw = hidden_text(r'update-components-actor__sub-description')
+        menu = container.find(attrs={'aria-label': POST_MENU_RE})
+        author = POST_MENU_RE.match(menu['aria-label']).group(1) if menu else ''
+        stamp = container.find(string=POST_TIME_RE)
+        timestamp_raw = clean_text(stamp) if stamp else ''
 
         header = ''
-        header_element = container.find(class_=re.compile(r'update-components-header'))
-        if header_element:
-            header = clean_text(header_element.get_text(separator=' ', strip=True))
+        reposted = container.find(string=REPOST_RE)
+        if reposted:
+            header = clean_text(reposted.parent.get_text(separator=' ', strip=True))
 
         images, videos = [], []
         for img in container.find_all('img'):
@@ -321,10 +332,8 @@ class LinkedInScraper:
     def scan_page(self):
         """Parse every post container currently in the DOM. Returns (new, old)."""
         soup = BeautifulSoup(self.page.content(), 'html.parser')
-        containers = soup.find_all('div', {'data-urn': re.compile(r'urn:li:activity:')})
-        if not containers:
-            containers = [d for d in soup.find_all('div', class_=True)
-                          if 'feed-shared-update-v2' in d.get('class', [])]
+        containers = [item for item in soup.find_all(attrs={'role': 'listitem'})
+                      if item.find(attrs={'aria-label': POST_MENU_RE})]
 
         new_count, old_count = 0, 0
         for container in containers:
@@ -332,6 +341,7 @@ class LinkedInScraper:
             if not post:
                 continue
             urn = post['urn']
+            self.urns_visible.add(urn)
 
             # Cutoff is checked before dedup so that posts already in the
             # database still signal "we have reached the old stuff, stop".
@@ -506,6 +516,10 @@ def cmd_export(args):
                     exit_code = EXIT_LOGIN_REQUIRED
                 else:
                     reason = scraper.run()
+                    if not scraper.urns_visible:
+                        status = 'nothing-seen'
+                        reason = f'no posts recognised ({reason})'
+                        exit_code = EXIT_NOTHING_SEEN
             except ProfileLockedError as exc:
                 status, reason = 'profile-locked', str(exc)
                 exit_code = EXIT_PROFILE_LOCKED
@@ -521,6 +535,11 @@ def cmd_export(args):
                                    posts_seen=scraper.posts_seen,
                                    media_new=scraper.media_new,
                                    media_failed=scraper.media_failed)
+        if exit_code == EXIT_NOTHING_SEEN:
+            print('\nNo posts recognised on the activity feed, not even old ones. '
+                  'Check LINKEDIN_PROFILE, or LinkedIn has changed its markup.',
+                  file=sys.stderr)
+            return exit_code
         if exit_code == EXIT_PROFILE_LOCKED:
             print(f'\n{reason}. Close that browser window (or finish the pending '
                   'login) and re-run.', file=sys.stderr)

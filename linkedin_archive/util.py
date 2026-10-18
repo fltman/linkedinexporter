@@ -6,11 +6,12 @@ from typing import Optional
 
 ACTIVITY_RE = re.compile(r'urn:li:activity:(\d+)')
 
-# Avatars, logos and UI chrome that show up in a post's <img> tags but are not
-# part of the post's own media.
+# Avatars, logos, video poster frames and UI chrome that show up in a post's
+# <img> tags but are not part of the post's own media.
 NON_CONTENT_IMAGE_MARKERS = (
     'profile-displayphoto', 'profile-picture', 'profile-framedphoto',
     'avatar', 'icon', 'company-logo', 'shrink_100_100', 'shrink_200_200',
+    'videocover',
 )
 
 
