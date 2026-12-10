@@ -1,701 +1,743 @@
 #!/usr/bin/env python3
-"""
-LinkedIn Post Exporter
-Downloads your LinkedIn posts including images and videos.
+"""LinkedIn personal archive.
+
+Scrapes your activity feed into a SQLite database (text and metadata) plus a
+content-addressed media store on disk (images and video). Designed to be run
+daily: each run only walks back far enough to reach posts it already has, so
+the scraping footprint stays small.
+
+    python linkedin_exporter.py login          # once, to establish a session
+    python linkedin_exporter.py import-archive PATH
+    python linkedin_exporter.py export         # daily catch-up
+    python linkedin_exporter.py stats | search QUERY | backfill
 """
 
-import os
+import argparse
 import json
-import time
+import os
 import random
 import re
-import hashlib
+import sys
+import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from datetime import datetime
-from typing import List, Dict, Optional
-from urllib.parse import urlparse, parse_qs
+from typing import Optional
 
-from playwright.sync_api import sync_playwright, Page, Browser
-from bs4 import BeautifulSoup
 import requests
+from bs4 import BeautifulSoup
 from dotenv import load_dotenv
+from playwright.sync_api import Error as PlaywrightError
+from playwright.sync_api import sync_playwright
+
+from linkedin_archive import docs as archive_docs
+from linkedin_archive.db import Archive
+from linkedin_archive.importer import (import_archive, import_legacy_export,
+                                        import_media_folder, link_site_archive)
+from linkedin_archive.util import (clean_text, extract_hashtags,
+                                   is_content_image, now_iso, urn_to_datetime)
 
 load_dotenv()
 
+DEFAULT_ARCHIVE = Path(__file__).parent / 'archive'
+ACTIVITY_URL = 'https://www.linkedin.com/feed/update/{urn}/'
+LOGGED_OUT_MARKERS = ('/login', '/authwall', '/checkpoint', '/uas/login', 'linkedin.com/signup')
+EXIT_LOGIN_REQUIRED = 2
+EXIT_PROFILE_LOCKED = 3
+# A run that recognised no posts at all, not even old ones. A healthy catch-up
+# always re-sees the newest post it holds, so this means the page is wrong or
+# LinkedIn changed its markup - not "nothing new today".
+EXIT_NOTHING_SEEN = 4
 
-class LinkedInExporter:
-    def __init__(self, output_dir: Optional[str] = None, save_raw_html: bool = False):
-        # Priority: parameter > env var > default
-        if output_dir is None:
-            output_dir = os.getenv("OUTPUT_DIR", "exports")
-        self.output_dir = Path(output_dir)
-        self.output_dir.mkdir(exist_ok=True)
+# LinkedIn's feed markup since October 2026 has hashed class names and no
+# data-urn. What survived are accessibility labels, test ids and links.
+POST_MENU_RE = re.compile(r'^Open control menu for post by (.+)$')
+# The permalink names the activity itself (for a repost, the repost) but only
+# some posts carry it. Own posts always carry the analytics link, which names
+# the original post. Reposts of other people's posts carry neither and are
+# skipped: without a URN they can neither be dated nor deduplicated.
+POST_URN_LINKS = (re.compile(r'/feed/update/(urn:li:activity:\d+)'),
+                  re.compile(r'/analytics/post-summary/(urn:li:activity:\d+)'))
+POST_TIME_RE = re.compile(r'^(\d+(s|m|h|d|w|mo|yr)|[A-Z][a-z]{2} \d{1,2}(, \d{4})?)( • Edited)?$')
+REPOST_RE = re.compile(r'^\s*reposted this\s*$')
 
-        # Rate limiting settings
-        self.min_delay = float(os.getenv("RATE_LIMIT_MIN_DELAY", "2"))
-        self.max_delay = float(os.getenv("RATE_LIMIT_MAX_DELAY", "5"))
 
-        # Whether to save raw HTML (off by default to reduce file size)
-        self.save_raw_html = save_raw_html
+class ProfileLockedError(RuntimeError):
+    """The browser profile is held by another live run."""
 
-        self.browser: Optional[Browser] = None
-        self.page: Optional[Page] = None
+# How far back a catch-up run re-checks past the newest post we already hold.
+# Covers posts that were published while a previous run was mid-scroll.
+CATCHUP_OVERLAP = timedelta(days=2)
+
+# LinkedIn's auth cookie. Everything else in the jar is anonymous tracking.
+AUTH_COOKIE = 'li_at'
+# How long a rescued session cookie is kept alive on disk.
+SESSION_TTL_DAYS = 180
+
+
+class LinkedInScraper:
+    def __init__(self, archive: Archive, profile_dir: Path, headless: bool = False,
+                 since: Optional[datetime] = None, max_scrolls: Optional[int] = None,
+                 profile_url: Optional[str] = None, download_media: bool = True):
+        self.archive = archive
+        self.profile_dir = Path(profile_dir)
+        self.headless = headless
+        self.since = since
+        self.max_scrolls = max_scrolls
+        self.profile_url = profile_url or os.getenv('LINKEDIN_PROFILE')
+        self.download_media = download_media
+
+        self.min_delay = float(os.getenv('RATE_LIMIT_MIN_DELAY', '2'))
+        self.max_delay = float(os.getenv('RATE_LIMIT_MAX_DELAY', '5'))
+
+        self.context = None
+        self.page = None
+        self.known_urns = archive.known_urns()
+        self.seen_this_run = set()
+        self.urns_visible = set()
+        self.posts_new = 0
+        self.posts_seen = 0
+        self.media_new = 0
+        self.media_failed = 0
+
+    # ------------------------------------------------------------ browser
+
+    def clear_stale_lock(self):
+        """Drop a SingletonLock left behind by a crashed or killed run.
+
+        Chromium's lock is a symlink named <host>-<pid>. If that pid is gone the
+        lock is stale and would otherwise block every future run forever - which
+        would silently kill the scheduled job. A lock held by a live process is
+        left alone; removing it risks corrupting that profile.
+        """
+        lock = self.profile_dir / 'SingletonLock'
+        try:
+            target = os.readlink(lock)
+        except OSError:
+            return None
+        tail = target.rsplit('-', 1)[-1]
+        if not tail.isdigit():
+            return None
+        pid = int(tail)
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            for name in ('SingletonLock', 'SingletonCookie', 'SingletonSocket'):
+                (self.profile_dir / name).unlink(missing_ok=True)
+            print(f'Cleared stale browser lock left by pid {pid}')
+            return None
+        except PermissionError:
+            pass
+        return pid
+
+    def open(self, playwright):
+        self.profile_dir.mkdir(parents=True, exist_ok=True)
+        holder = self.clear_stale_lock()
+        try:
+            self.context = playwright.chromium.launch_persistent_context(
+                user_data_dir=str(self.profile_dir),
+                headless=self.headless,
+                viewport={'width': 1440, 'height': 900},
+                args=['--disable-blink-features=AutomationControlled'],
+            )
+        except PlaywrightError as exc:
+            if 'ProcessSingleton' not in str(exc):
+                raise
+            raise ProfileLockedError(
+                f'browser profile is in use by pid {holder}' if holder
+                else 'browser profile is in use by another run') from None
+        self.page = self.context.pages[0] if self.context.pages else self.context.new_page()
+        self.page.set_default_timeout(60000)
+
+    def close(self):
+        if self.context:
+            self.context.close()
 
     def random_delay(self):
-        """Add a random delay to simulate human behavior and avoid rate limiting."""
-        delay = random.uniform(self.min_delay, self.max_delay)
-        print(f"  Waiting {delay:.1f} seconds...")
-        time.sleep(delay)
+        time.sleep(random.uniform(self.min_delay, self.max_delay))
 
-    def _clean_text(self, text: str) -> str:
-        """Clean up extracted text by removing extra whitespace and normalizing."""
-        if not text:
-            return ""
+    @property
+    def session_file(self):
+        return self.archive.root / 'session-cookies.json'
 
-        # Replace multiple spaces/newlines with single space
-        text = re.sub(r'\s+', ' ', text)
+    def save_session(self):
+        """Snapshot auth cookies, promoting session cookies to persistent ones.
 
-        # Remove leading/trailing whitespace
-        text = text.strip()
-
-        # Fix common issues
-        text = text.replace('\u200b', '')  # Zero-width space
-        text = text.replace('\xa0', ' ')   # Non-breaking space
-
-        return text
-
-    def _extract_hashtags(self, text: str) -> List[str]:
-        """Extract hashtags from text."""
-        if not text:
-            return []
-        return re.findall(r'#\w+', text)
-
-    def _extract_mentions(self, element) -> List[str]:
-        """Extract @mentions from post."""
-        mentions = []
-        if element:
-            # Look for LinkedIn profile links
-            links = element.find_all('a', href=re.compile(r'/in/'))
-            for link in links:
-                mention_text = link.get_text(strip=True)
-                if mention_text and not mention_text.startswith('#'):
-                    mentions.append(mention_text)
-        return mentions
-
-    def login(self, email: Optional[str] = None, password: Optional[str] = None):
+        Chromium drops session cookies when the browser exits. LinkedIn issues
+        several that way, so an unattended job that restarts the browser loses
+        the login and fails every run afterwards with nothing to show for it.
         """
-        Login to LinkedIn. If credentials not provided, will pause for manual login.
-        """
-        print("Navigating to LinkedIn...")
-        self.page.goto("https://www.linkedin.com/login")
-        self.random_delay()
-
-        email = email or os.getenv("LINKEDIN_EMAIL")
-        password = password or os.getenv("LINKEDIN_PASSWORD")
-
-        if email and password:
-            print("Logging in with credentials...")
-            self.page.fill('input[name="session_key"]', email)
-            self.page.fill('input[name="session_password"]', password)
-            self.page.click('button[type="submit"]')
-            self.random_delay()
-
-            # Wait for navigation to complete
-            try:
-                self.page.wait_for_load_state("load", timeout=30000)
-            except Exception:
-                print("  Note: Page may still be loading, continuing...")
-            time.sleep(2)
-        else:
-            print("\n" + "="*60)
-            print("MANUAL LOGIN REQUIRED")
-            print("="*60)
-            print("Please log in to LinkedIn in the browser window.")
-            print("Press Enter here when you've successfully logged in...")
-            print("="*60 + "\n")
-            input()
-
-    def navigate_to_profile(self, profile_url: Optional[str] = None):
-        """Navigate to the user's recent activity page."""
-        if profile_url:
-            # Ensure we're going to the recent activity page
-            if '/recent-activity/all/' not in profile_url:
-                # Remove trailing slash if present
-                profile_url = profile_url.rstrip('/')
-                activity_url = f"{profile_url}/recent-activity/all/"
-            else:
-                activity_url = profile_url
-            print(f"Navigating to recent activity: {activity_url}")
-            self.page.goto(activity_url, wait_until="domcontentloaded", timeout=60000)
-        else:
-            print("Navigating to your recent activity...")
-            # First go to profile to get the actual username
-            self.page.goto("https://www.linkedin.com/in/me/", wait_until="domcontentloaded", timeout=60000)
-            time.sleep(2)
-
-            # Get the actual profile URL (LinkedIn redirects /in/me/ to actual username)
-            current_url = self.page.url
-            print(f"  Profile URL: {current_url}")
-
-            # Navigate to recent activity
-            if '/in/me/' in current_url:
-                # Fallback if redirect didn't happen
-                activity_url = "https://www.linkedin.com/in/me/recent-activity/all/"
-            else:
-                # Extract profile URL and add recent-activity
-                base_url = current_url.rstrip('/').split('?')[0]  # Remove query params
-                activity_url = f"{base_url}/recent-activity/all/"
-
-            print(f"  Navigating to: {activity_url}")
-            self.page.goto(activity_url, wait_until="domcontentloaded", timeout=60000)
-
-        self.random_delay()
-
-        # Wait for the page to be interactive (don't wait for networkidle as LinkedIn has continuous requests)
         try:
-            self.page.wait_for_load_state("load", timeout=30000)
-        except Exception as e:
-            print(f"  Note: Page may still be loading background content, continuing anyway...")
+            cookies = [c for c in self.context.cookies()
+                       if 'linkedin' in (c.get('domain') or '')]
+        except Exception:
+            return False
+        if not any(c.get('name') == AUTH_COOKIE for c in cookies):
+            return False
+        horizon = time.time() + SESSION_TTL_DAYS * 86400
+        for cookie in cookies:
+            expires = cookie.get('expires')
+            if not expires or expires < 0 or expires < time.time():
+                cookie['expires'] = horizon
+        self.session_file.write_text(json.dumps(cookies, indent=2))
+        os.chmod(self.session_file, 0o600)
+        return True
 
-        # Give the page a moment to render initial content
+    def restore_session(self) -> bool:
+        """Re-inject saved cookies when the profile has lost the auth cookie."""
+        if not self.session_file.is_file():
+            return False
+        try:
+            saved = json.loads(self.session_file.read_text())
+        except (OSError, ValueError):
+            return False
+        live = {c.get('name') for c in self.context.cookies()
+                if 'linkedin' in (c.get('domain') or '')}
+        if AUTH_COOKIE in live:
+            return False
+        try:
+            self.context.add_cookies(saved)
+        except Exception:
+            return False
+        return True
+
+    def logged_in(self) -> bool:
+        """Check session validity by loading the feed and inspecting the URL."""
+        self.restore_session()
+        self.page.goto('https://www.linkedin.com/feed/',
+                       wait_until='domcontentloaded', timeout=60000)
         time.sleep(2)
+        if any(marker in self.page.url for marker in LOGGED_OUT_MARKERS):
+            return False
+        self.save_session()
+        return True
 
-    def scroll_to_load_posts(self, num_scrolls: int = 10):
-        """
-        Scroll the page to load more posts.
-        LinkedIn uses infinite scroll, so we need to scroll to load content.
-        """
-        print(f"Scrolling to load posts ({num_scrolls} scrolls)...")
+    def activity_url(self) -> str:
+        if self.profile_url:
+            url = self.profile_url.rstrip('/')
+            return url if '/recent-activity/' in url else f'{url}/recent-activity/all/'
+        self.page.goto('https://www.linkedin.com/in/me/',
+                       wait_until='domcontentloaded', timeout=60000)
+        time.sleep(2)
+        base = self.page.url.rstrip('/').split('?')[0]
+        return f'{base}/recent-activity/all/'
 
-        for i in range(num_scrolls):
-            print(f"  Scroll {i+1}/{num_scrolls}")
+    def expand_see_more(self):
+        try:
+            buttons = self.page.query_selector_all(
+                'button[data-testid="expandable-text-button"]:has-text("more")')
+        except Exception:
+            return
+        for button in buttons:
+            try:
+                if button.is_visible():
+                    button.click(timeout=2000)
+                    time.sleep(0.15)
+            except Exception:
+                continue
 
-            # Scroll to bottom
-            self.page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
+    # -------------------------------------------------------------- media
+
+    def fetch_bytes(self, url: str):
+        """Fetch media, preferring the browser context so cookies come along."""
+        if self.context:
+            try:
+                response = self.context.request.get(url, timeout=45000)
+                if response.ok:
+                    return response.body(), response.headers.get('content-type', ''), response.status
+                return None, '', response.status
+            except Exception:
+                pass
+        try:
+            response = requests.get(url, timeout=45)
+            if response.ok:
+                return response.content, response.headers.get('content-type', ''), response.status_code
+            return None, '', response.status_code
+        except requests.RequestException:
+            return None, '', None
+
+    def store_media(self, urn: str, urls, kind: str):
+        for position, url in enumerate(urls):
+            media_id = self.archive.link_media(urn, url, kind, position)
+            row = self.archive.conn.execute(
+                'SELECT status FROM media WHERE id = ?', (media_id,)).fetchone()
+            if row['status'] == 'stored' or not self.download_media:
+                continue
+            time.sleep(random.uniform(0.5, 1.5))
+            content, content_type, status = self.fetch_bytes(url)
+            if content:
+                self.archive.store_bytes(media_id, content, content_type)
+                self.media_new += 1
+            else:
+                self.archive.mark_media(
+                    media_id, 'expired' if status == 403 else 'failed', status)
+                self.media_failed += 1
+
+    # ------------------------------------------------------------ parsing
+
+    @staticmethod
+    def parse_post(container) -> Optional[dict]:
+        """Pull one post's fields out of its feed list item."""
+        urn = ''
+        for pattern in POST_URN_LINKS:
+            link = container.find('a', href=pattern)
+            if link:
+                urn = pattern.search(link['href']).group(1)
+                break
+        if not urn:
+            return None
+
+        text = ''
+        box = container.find(attrs={'data-testid': 'expandable-text-box'})
+        if box:
+            # The "…more" toggle sits inside the text box; keep it out.
+            text = clean_text(' '.join(s for s in box.find_all(string=True)
+                                       if not s.find_parent('button')))
+
+        menu = container.find(attrs={'aria-label': POST_MENU_RE})
+        author = POST_MENU_RE.match(menu['aria-label']).group(1) if menu else ''
+        stamp = container.find(string=POST_TIME_RE)
+        timestamp_raw = clean_text(stamp) if stamp else ''
+
+        header = ''
+        reposted = container.find(string=REPOST_RE)
+        if reposted:
+            header = clean_text(reposted.parent.get_text(separator=' ', strip=True))
+
+        images, videos = [], []
+        for img in container.find_all('img'):
+            src = img.get('src', '')
+            if is_content_image(src) and src not in images:
+                images.append(src)
+        for video in container.find_all('video'):
+            for src in (video.get('src'), video.get('data-sources')):
+                if src and src.startswith('http') and src not in videos:
+                    videos.append(src)
+
+        if not text and not images and not videos:
+            return None
+
+        return {
+            'urn': urn,
+            'author': author,
+            'text': text,
+            'timestamp_raw': timestamp_raw,
+            'header': header or None,
+            'is_repost': bool(header and 'repost' in header.lower()),
+            'is_own': True,
+            'hashtags': extract_hashtags(text),
+            'images': images,
+            'videos': videos,
+        }
+
+    def scan_page(self):
+        """Parse every post container currently in the DOM. Returns (new, old)."""
+        soup = BeautifulSoup(self.page.content(), 'html.parser')
+        containers = [item for item in soup.find_all(attrs={'role': 'listitem'})
+                      if item.find(attrs={'aria-label': POST_MENU_RE})]
+
+        new_count, old_count = 0, 0
+        for container in containers:
+            post = self.parse_post(container)
+            if not post:
+                continue
+            urn = post['urn']
+            self.urns_visible.add(urn)
+
+            # Cutoff is checked before dedup so that posts already in the
+            # database still signal "we have reached the old stuff, stop".
+            posted_at = urn_to_datetime(urn)
+            if self.since and posted_at and posted_at < self.since:
+                old_count += 1
+                continue
+            if urn in self.seen_this_run:
+                continue
+            self.seen_this_run.add(urn)
+            if urn in self.known_urns:
+                self.posts_seen += 1
+                continue
+
+            is_new = self.archive.upsert_post(post, 'exporter')
+            self.known_urns.add(urn)
+            if is_new:
+                self.posts_new += 1
+                new_count += 1
+                stamp = f'{posted_at:%Y-%m-%d}' if posted_at else '????-??-??'
+                preview = (post['text'] or '')[:60]
+                print(f"  + {stamp} {preview}")
+            self.store_media(urn, post['images'], 'image')
+            self.store_media(urn, post['videos'], 'video')
+            self.archive.conn.commit()
+
+        return new_count, old_count
+
+    # ------------------------------------------------------------- export
+
+    def run(self) -> str:
+        url = self.activity_url()
+        print(f'Activity feed: {url}')
+        self.page.goto(url, wait_until='domcontentloaded', timeout=60000)
+        self.random_delay()
+
+        quiet_scrolls, scrolls = 0, 0
+        reason = 'end of feed'
+        while True:
+            scrolls += 1
+            self.expand_see_more()
+            new_count, old_count = self.scan_page()
+            print(f'  scroll {scrolls}: +{new_count} new, {old_count} below cutoff')
+
+            if self.since and old_count >= 3:
+                reason = f'reached posts older than {self.since:%Y-%m-%d}'
+                break
+            if self.max_scrolls and scrolls >= self.max_scrolls:
+                reason = f'scroll limit ({self.max_scrolls}) reached'
+                break
+            quiet_scrolls = quiet_scrolls + 1 if new_count == 0 else 0
+            if quiet_scrolls >= 5:
+                reason = 'no new posts in 5 scrolls'
+                break
+
+            self.page.evaluate('window.scrollTo(0, document.body.scrollHeight)')
+            self.random_delay()
+            self.page.evaluate('window.scrollBy(0, -250)')
+            time.sleep(0.5)
+        return reason
+
+    def backfill_media(self, limit: int):
+        """Re-visit posts whose media URLs died, to capture freshly signed ones."""
+        rows = self.archive.conn.execute(
+            """SELECT DISTINCT pm.urn FROM post_media pm
+                 JOIN media m ON m.id = pm.media_id
+                WHERE m.status IN ('expired', 'failed')
+                ORDER BY pm.urn DESC LIMIT ?""", (limit,)).fetchall()
+        print(f'Backfilling media for {len(rows)} post(s)')
+        for index, row in enumerate(rows, 1):
+            urn = row['urn']
+            try:
+                self.page.goto(ACTIVITY_URL.format(urn=urn),
+                               wait_until='domcontentloaded', timeout=60000)
+                time.sleep(2)
+                self.expand_see_more()
+                soup = BeautifulSoup(self.page.content(), 'html.parser')
+                images = [i.get('src', '') for i in soup.find_all('img')
+                          if is_content_image(i.get('src', ''))]
+                videos = [v.get('src') for v in soup.find_all('video')
+                          if (v.get('src') or '').startswith('http')]
+                print(f'  [{index}/{len(rows)}] {urn}: {len(images)} img, {len(videos)} vid')
+                self.store_media(urn, images, 'image')
+                self.store_media(urn, videos, 'video')
+                self.archive.conn.commit()
+            except Exception as exc:
+                print(f'  [{index}/{len(rows)}] {urn}: failed ({exc})')
             self.random_delay()
 
-            # Scroll up a bit (more human-like)
-            self.page.evaluate("window.scrollBy(0, -300)")
-            time.sleep(0.5)
 
-    def expand_all_posts(self):
-        """
-        Expand all 'see more' buttons to get full post text.
-        Critical for getting complete content!
-        """
-        print("\nExpanding truncated posts to get full content...")
+# ---------------------------------------------------------------- commands
 
-        # Find all "see more" buttons - LinkedIn uses various selectors
-        see_more_selectors = [
-            'button[aria-label*="see more"]',
-            'button.feed-shared-inline-show-more-text__see-more-less-toggle',
-            'button[data-tracking-control-name*="see_more"]',
-            '.feed-shared-inline-show-more-text button',
-            'button:has-text("see more")',
-            'button:has-text("…see more")'
-        ]
+def parse_date(raw: str) -> datetime:
+    for fmt in ('%Y-%m-%d', '%Y%m%d'):
+        try:
+            return datetime.strptime(raw.strip(), fmt).replace(tzinfo=timezone.utc)
+        except ValueError:
+            continue
+    raise argparse.ArgumentTypeError(f'unrecognised date {raw!r} (use YYYY-MM-DD)')
 
-        expanded_count = 0
-        total_buttons = 0
 
-        # First, count total buttons
-        for selector in see_more_selectors:
+def resolve_since(archive: Archive, args) -> Optional[datetime]:
+    """Explicit --since wins; --all disables the cutoff; otherwise catch up."""
+    if args.all:
+        return None
+    if args.since:
+        return args.since
+    newest = archive.last_post_datetime()
+    if not newest:
+        return None
+    return datetime.fromisoformat(newest) - CATCHUP_OVERLAP
+
+
+def with_browser(archive, args, headless):
+    """Open a browser, verify the session, and hand back a ready scraper."""
+    scraper = LinkedInScraper(
+        archive, profile_dir=Path(args.archive) / 'browser-profile',
+        headless=headless, profile_url=getattr(args, 'profile', None),
+        since=None, max_scrolls=getattr(args, 'max_scrolls', None),
+        download_media=not getattr(args, 'no_media', False))
+    return scraper
+
+
+def cmd_login(args):
+    with Archive(args.archive) as archive:
+        scraper = with_browser(archive, args, headless=False)
+        with sync_playwright() as playwright:
             try:
-                buttons = self.page.query_selector_all(selector)
-                for button in buttons:
-                    try:
-                        if button.is_visible():
-                            total_buttons += 1
-                    except Exception:
-                        continue
-            except Exception:
-                continue
-
-        print(f"  Found {total_buttons} truncated posts to expand")
-
-        # Now expand them
-        for selector in see_more_selectors:
-            try:
-                # Find all matching buttons
-                buttons = self.page.query_selector_all(selector)
-
-                for button in buttons:
-                    try:
-                        # Check if button is visible
-                        if button.is_visible():
-                            # Scroll button into view
-                            button.scroll_into_view_if_needed()
-                            time.sleep(0.3)
-
-                            # Click to expand
-                            button.click()
-                            expanded_count += 1
-
-                            # Show progress
-                            if expanded_count % 10 == 0 or expanded_count == total_buttons:
-                                print(f"  Expanded {expanded_count}/{total_buttons} posts...")
-
-                            time.sleep(0.2)  # Small delay between clicks
-                    except Exception:
-                        # Button might have disappeared or is not clickable
-                        continue
-
-            except Exception:
-                # Selector might not match anything
-                continue
-
-        print(f"  ✓ Successfully expanded {expanded_count} posts")
-
-        # Give the page a moment to finish expanding
-        time.sleep(2)
-
-    def extract_posts(self) -> List[Dict]:
-        """Extract post data from the current page."""
-        print("Extracting posts from page...")
-
-        # Get the page content
-        content = self.page.content()
-        soup = BeautifulSoup(content, 'html.parser')
-
-        posts = []
-
-        # Find all post containers
-        # LinkedIn's structure may vary, these are common selectors
-        post_containers = soup.find_all('div', class_=re.compile(r'feed-shared-update-v2'))
-
-        if not post_containers:
-            # Try alternative selector
-            post_containers = soup.find_all('div', {'data-urn': re.compile(r'urn:li:activity:')})
-
-        if not post_containers:
-            # Try even more generic selector
-            post_containers = soup.find_all('div', class_=re.compile(r'feed.*update'))
-
-        print(f"Found {len(post_containers)} post containers")
-
-        # Track extraction stats
-        stats = {
-            'with_text': 0,
-            'with_author': 0,
-            'with_timestamp': 0,
-            'with_images': 0,
-            'with_videos': 0,
-            'empty': 0
-        }
-
-        for idx, post_container in enumerate(post_containers):
-            try:
-                post_data = self._extract_post_data(post_container, idx)
-                if post_data:
-                    posts.append(post_data)
-
-                    # Track stats
-                    if post_data.get('text'):
-                        stats['with_text'] += 1
-                    if post_data.get('author'):
-                        stats['with_author'] += 1
-                    if post_data.get('timestamp'):
-                        stats['with_timestamp'] += 1
-                    if post_data.get('images'):
-                        stats['with_images'] += 1
-                    if post_data.get('videos'):
-                        stats['with_videos'] += 1
-                    if not any([post_data.get('text'), post_data.get('images'), post_data.get('videos')]):
-                        stats['empty'] += 1
-
-                    # Show progress every 50 posts
-                    if (idx + 1) % 50 == 0:
-                        print(f"  Processed {idx + 1}/{len(post_containers)} posts...")
-            except Exception as e:
-                print(f"  Error extracting post {idx}: {e}")
-
-        # Print extraction summary
-        print(f"\nExtraction Summary:")
-        print(f"  Total posts: {len(posts)}")
-        print(f"  Posts with text: {stats['with_text']}")
-        print(f"  Posts with author: {stats['with_author']}")
-        print(f"  Posts with timestamp: {stats['with_timestamp']}")
-        print(f"  Posts with images: {stats['with_images']}")
-        print(f"  Posts with videos: {stats['with_videos']}")
-        print(f"  Empty posts: {stats['empty']}")
-
-        if stats['with_text'] == 0 and len(posts) > 0:
-            print("\n⚠ WARNING: No text extracted from any posts!")
-            print("  LinkedIn's HTML structure may have changed.")
-            print("  Run: python debug_live.py")
-            print("  This will help identify the correct selectors.")
-
-        return posts
-
-    def _extract_post_data(self, post_container, idx: int) -> Optional[Dict]:
-        """Extract data from a single post container with cleaned text."""
-
-        # Try multiple selectors for text content
-        # Based on actual LinkedIn HTML structure from debug
-        text_elem = None
-        text_selectors = [
-            ('div', re.compile(r'update-components-text')),  # Primary text container
-            ('span', re.compile(r'break-words')),            # Text wrapper
-            ('div', re.compile(r'feed-shared-text')),        # Old structure
-        ]
-
-        for tag, pattern in text_selectors:
-            text_elem = post_container.find(tag, class_=pattern)
-            if text_elem:
-                break
-
-        # If still no text, look specifically for the inline show-more container
-        if not text_elem:
-            show_more = post_container.find('div', class_=re.compile(r'feed-shared-inline-show-more-text'))
-            if show_more:
-                # The text is inside this container
-                text_elem = show_more.find('span', class_=re.compile(r'break-words'))
-                if not text_elem:
-                    text_elem = show_more
-
-        raw_text = text_elem.get_text(separator=' ', strip=True) if text_elem else ''
-
-        # Clean the text
-        clean_text = self._clean_text(raw_text)
-
-        # Extract structured data
-        hashtags = self._extract_hashtags(clean_text)
-        mentions = self._extract_mentions(text_elem)
-
-        # Extract timestamp - based on actual LinkedIn HTML
-        timestamp = ''
-        time_selectors = [
-            ('span', re.compile(r'update-components-actor__sub-description')),  # Current structure
-            ('span', re.compile(r'feed-shared-actor__sub-description')),        # Old structure
-            ('time', None),
-        ]
-
-        for tag, pattern in time_selectors:
-            if pattern:
-                time_elem = post_container.find(tag, class_=pattern)
-            else:
-                time_elem = post_container.find(tag)
-
-            if time_elem:
-                # Get the visually-hidden version for clean text
-                visually_hidden = time_elem.find('span', class_='visually-hidden')
-                if visually_hidden:
-                    timestamp = self._clean_text(visually_hidden.get_text())
-                else:
-                    timestamp = self._clean_text(time_elem.get_text())
-                break
-
-        # Extract author info - based on actual LinkedIn HTML
-        author = ''
-        # The author name is in update-components-actor__title or similar
-        author_containers = [
-            post_container.find('span', class_=re.compile(r'update-components-actor__title')),
-            post_container.find('div', class_=re.compile(r'update-components-actor__meta')),
-        ]
-
-        for container in author_containers:
-            if container:
-                # Look for visually-hidden span (cleanest text)
-                visually_hidden = container.find('span', class_='visually-hidden')
-                if visually_hidden:
-                    author_text = self._clean_text(visually_hidden.get_text())
-                    # Remove "Verified • You" type suffixes
-                    if author_text and '•' not in author_text[:30]:  # Author name shouldnt have • in first part
-                        author = author_text.split('•')[0].strip()
-                        break
-                    elif author_text:
-                        author = author_text.split('•')[0].strip()
-                        break
-
-                # Fallback to hoverable-link-text
-                hoverable = container.find('span', class_=re.compile(r'hoverable-link-text'))
-                if hoverable and not author:
-                    author = self._clean_text(hoverable.get_text())
-                    break
-
-        # Extract images - try multiple approaches
-        images = []
-
-        # Try specific LinkedIn image classes first
-        img_classes = [
-            re.compile(r'feed-shared-image'),
-            re.compile(r'update-components-image'),
-            re.compile(r'ivm-view-attr__img'),
-        ]
-
-        for pattern in img_classes:
-            img_elems = post_container.find_all('img', class_=pattern)
-            for img in img_elems:
-                src = img.get('src')
-                if src and ('media.licdn.com' in src or 'dms.licdn.com' in src):
-                    if src not in images:
-                        images.append(src)
-
-        # If no images found with specific classes, find all images with LinkedIn URLs
-        if not images:
-            all_imgs = post_container.find_all('img')
-            for img in all_imgs:
-                src = img.get('src', '')
-                classes = ' '.join(img.get('class', [])).lower()
-
-                # LinkedIn media URLs
-                if any(domain in src for domain in ['media.licdn.com', 'dms.licdn.com', 'media-exp']):
-                    # Skip profile pictures, icons, and small images
-                    skip_patterns = [
-                        'profile-displayphoto',  # Profile pictures
-                        'profile-picture',
-                        'avatar',               # Avatar images
-                        'ic_',                  # Icons
-                        'icon',
-                    ]
-
-                    if not any(pattern in src.lower() or pattern in classes for pattern in skip_patterns):
-                        if src not in images:
-                            images.append(src)
-
-        # Extract videos
-        videos = []
-        video_elems = post_container.find_all('video')
-        for video in video_elems:
-            src = video.get('src')
-            if src:
-                videos.append(src)
-
-        # Look for video in attributes
-        video_containers = post_container.find_all('div', {'data-sources': True})
-        for container in video_containers:
-            sources = container.get('data-sources')
-            if sources:
-                videos.append(sources)
-
-        # Extract links from text
-        links = []
-        if text_elem:
-            link_elems = text_elem.find_all('a', href=True)
-            for link in link_elems:
-                href = link.get('href')
-                # Skip LinkedIn internal links
-                if href and not any(x in href for x in ['/in/', '/company/', '/hashtag/']):
-                    links.append({
-                        'url': href,
-                        'text': self._clean_text(link.get_text())
-                    })
-
-        # Build clean post object
-        post = {
-            'id': idx,
-            'text': clean_text,
-            'author': author,
-            'timestamp': timestamp,
-            'hashtags': hashtags,
-            'mentions': mentions,
-            'links': links,
-            'images': images,
-            'videos': videos
-        }
-
-        # Optionally include raw HTML (off by default to reduce file size)
-        if self.save_raw_html:
-            post['raw_html'] = str(post_container)
-
-        return post if (post['text'] or post['images'] or post['videos']) else None
-
-    def download_media(self, posts: List[Dict], session_dir: Path):
-        """Download images and videos from posts with deduplication."""
-        print("\nDownloading media files...")
-
-        media_dir = session_dir / "media"
-        media_dir.mkdir(exist_ok=True)
-
-        # Track downloaded URLs to avoid duplicates
-        url_to_file = {}
-        stats = {'images': 0, 'videos': 0, 'duplicates_skipped': 0}
-
-        for post in posts:
-            post_id = post['id']
-
-            # Download images
-            for img_idx, img_url in enumerate(post['images']):
-                try:
-                    # Check if we've already downloaded this URL
-                    if img_url in url_to_file:
-                        filepath = url_to_file[img_url]
-                        stats['duplicates_skipped'] += 1
-                        print(f"  Reusing existing image (duplicate URL)")
-                    else:
-                        # Create unique filename based on URL hash
-                        url_hash = hashlib.md5(img_url.encode()).hexdigest()[:12]
-                        filename = f"image_{url_hash}.jpg"
-                        filepath = media_dir / filename
-                        self._download_file(img_url, filepath)
-                        url_to_file[img_url] = filepath
-                        stats['images'] += 1
-
-                    post['images'][img_idx] = {
-                        'url': img_url,
-                        'local_file': str(filepath.relative_to(session_dir))
-                    }
-                except Exception as e:
-                    print(f"  Error downloading image for post {post_id}: {e}")
-
-            # Download videos
-            for vid_idx, vid_url in enumerate(post['videos']):
-                try:
-                    # Check if we've already downloaded this URL
-                    if vid_url in url_to_file:
-                        filepath = url_to_file[vid_url]
-                        stats['duplicates_skipped'] += 1
-                        print(f"  Reusing existing video (duplicate URL)")
-                    else:
-                        # Create unique filename based on URL hash
-                        url_hash = hashlib.md5(vid_url.encode()).hexdigest()[:12]
-                        filename = f"video_{url_hash}.mp4"
-                        filepath = media_dir / filename
-                        self._download_file(vid_url, filepath)
-                        url_to_file[vid_url] = filepath
-                        stats['videos'] += 1
-
-                    post['videos'][vid_idx] = {
-                        'url': vid_url,
-                        'local_file': str(filepath.relative_to(session_dir))
-                    }
-                except Exception as e:
-                    print(f"  Error downloading video for post {post_id}: {e}")
-
-        print(f"\nMedia download stats:")
-        print(f"  Images downloaded: {stats['images']}")
-        print(f"  Videos downloaded: {stats['videos']}")
-        print(f"  Duplicates skipped: {stats['duplicates_skipped']}")
-
-    def _download_file(self, url: str, filepath: Path):
-        """Download a file from URL to filepath."""
-        if filepath.exists():
-            print(f"  Skipping {filepath.name} (already exists)")
-            return
-
-        print(f"  Downloading {filepath.name}...")
-
-        # Add random delay to avoid rate limiting
-        time.sleep(random.uniform(0.5, 1.5))
-
-        response = requests.get(url, stream=True, timeout=30)
-        response.raise_for_status()
-
-        with open(filepath, 'wb') as f:
-            for chunk in response.iter_content(chunk_size=8192):
-                f.write(chunk)
-
-    def save_posts(self, posts: List[Dict]) -> Path:
-        """Save posts to JSON file."""
-        # Create session directory with timestamp
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        session_dir = self.output_dir / f"export_{timestamp}"
-        session_dir.mkdir(exist_ok=True)
-
-        # Save posts JSON
-        posts_file = session_dir / "posts.json"
-        with open(posts_file, 'w', encoding='utf-8') as f:
-            json.dump(posts, f, indent=2, ensure_ascii=False)
-
-        print(f"\nSaved {len(posts)} posts to {posts_file}")
-        return session_dir
-
-    def export(self, profile_url: Optional[str] = None, num_scrolls: int = 10,
-               email: Optional[str] = None, password: Optional[str] = None):
-        """
-        Main export function.
-
-        Args:
-            profile_url: LinkedIn profile URL (if None, uses env var or logged-in user's profile)
-            num_scrolls: Number of times to scroll to load more posts
-            email: LinkedIn email (if None, uses env var or manual login)
-            password: LinkedIn password (if None, uses env var or manual login)
-        """
-        print("="*60)
-        print("LinkedIn Post Exporter")
-        print("="*60)
-
-        # Use profile from env var if not specified
-        if profile_url is None:
-            profile_url = os.getenv("LINKEDIN_PROFILE")
-            if profile_url:
-                print(f"Using profile from .env: {profile_url}")
-
-        with sync_playwright() as p:
-            # Launch browser (headless=False so you can see what's happening)
-            print("Launching browser...")
-            self.browser = p.chromium.launch(headless=False)
-            self.page = self.browser.new_page()
-
-            try:
-                # Login
-                self.login(email, password)
-
-                # Navigate to profile
-                self.navigate_to_profile(profile_url)
-
-                # Scroll to load posts
-                self.scroll_to_load_posts(num_scrolls)
-
-                # Expand all "see more" buttons to get full content
-                self.expand_all_posts()
-
-                # Extract posts
-                posts = self.extract_posts()
-
-                if not posts:
-                    print("\nNo posts found. Try adjusting the selectors or scrolling more.")
-                    return
-
-                # Save posts
-                session_dir = self.save_posts(posts)
-
-                # Download media
-                self.download_media(posts, session_dir)
-
-                # Save updated posts with media references
-                posts_file = session_dir / "posts.json"
-                with open(posts_file, 'w', encoding='utf-8') as f:
-                    json.dump(posts, f, indent=2, ensure_ascii=False)
-
-                print("\n" + "="*60)
-                print("Export completed successfully!")
-                print(f"Output directory: {session_dir}")
-                print("="*60)
-
+                scraper.open(playwright)
+                if scraper.logged_in():
+                    print('Already logged in - session is valid.')
+                    return 0
+                scraper.page.goto('https://www.linkedin.com/login',
+                                  wait_until='domcontentloaded')
+                print('\n' + '=' * 60)
+                print('Log in to LinkedIn in the browser window (complete 2FA).')
+                print('Then press Enter here.')
+                print('=' * 60)
+                input()
+                if scraper.logged_in():
+                    print(f'Session stored in {scraper.profile_dir}')
+                    if scraper.session_file.is_file():
+                        print(f'Auth cookies snapshotted to {scraper.session_file}')
+                    return 0
+                print('Still not logged in - nothing was saved.')
+                return 1
+            except ProfileLockedError as exc:
+                print(f'{exc}. Close that browser window and re-run.', file=sys.stderr)
+                return EXIT_PROFILE_LOCKED
             finally:
-                print("\nClosing browser...")
-                self.browser.close()
+                scraper.close()
+
+
+def cmd_export(args):
+    with Archive(args.archive) as archive:
+        since = resolve_since(archive, args)
+        scraper = with_browser(archive, args, headless=args.headless)
+        scraper.since = since
+
+        print(f'Archive: {archive.db_path}')
+        print(f'Known posts: {len(scraper.known_urns)}')
+        print('Cutoff: ' + (f'{since:%Y-%m-%d %H:%M}Z' if since else 'none (full history)'))
+
+        run_id = archive.start_run('export', since.isoformat() if since else None)
+        status, reason, exit_code = 'ok', '', 0
+        with sync_playwright() as playwright:
+            try:
+                scraper.open(playwright)
+                if not scraper.logged_in():
+                    status = 'login-required'
+                    reason = 'session expired; run: login'
+                    exit_code = EXIT_LOGIN_REQUIRED
+                else:
+                    reason = scraper.run()
+                    if not scraper.urns_visible:
+                        status = 'nothing-seen'
+                        reason = f'no posts recognised ({reason})'
+                        exit_code = EXIT_NOTHING_SEEN
+            except ProfileLockedError as exc:
+                status, reason = 'profile-locked', str(exc)
+                exit_code = EXIT_PROFILE_LOCKED
+            except KeyboardInterrupt:
+                status, reason = 'interrupted', 'stopped by user'
+            except Exception as exc:
+                status, reason = 'error', str(exc)
+                raise
+            finally:
+                scraper.close()
+                archive.finish_run(run_id, status, reason,
+                                   posts_new=scraper.posts_new,
+                                   posts_seen=scraper.posts_seen,
+                                   media_new=scraper.media_new,
+                                   media_failed=scraper.media_failed)
+        if exit_code == EXIT_NOTHING_SEEN:
+            print('\nNo posts recognised on the activity feed, not even old ones. '
+                  'Check LINKEDIN_PROFILE, or LinkedIn has changed its markup.',
+                  file=sys.stderr)
+            return exit_code
+        if exit_code == EXIT_PROFILE_LOCKED:
+            print(f'\n{reason}. Close that browser window (or finish the pending '
+                  'login) and re-run.', file=sys.stderr)
+            return exit_code
+        if exit_code:
+            print('\nNot logged in. Run:  python linkedin_exporter.py login',
+                  file=sys.stderr)
+            return exit_code
+        print(f'\nStopped: {reason}')
+        print(f'New posts: {scraper.posts_new} | already held: {scraper.posts_seen} | '
+              f'media stored: {scraper.media_new} | media failed: {scraper.media_failed}')
+    return 0
+
+
+def cmd_backfill(args):
+    with Archive(args.archive) as archive:
+        scraper = with_browser(archive, args, headless=args.headless)
+        run_id = archive.start_run('backfill')
+        status, reason, exit_code = 'ok', f'limit={args.limit}', 0
+        with sync_playwright() as playwright:
+            try:
+                scraper.open(playwright)
+                if not scraper.logged_in():
+                    status, reason = 'login-required', 'session expired'
+                    exit_code = EXIT_LOGIN_REQUIRED
+                else:
+                    scraper.backfill_media(args.limit)
+            except ProfileLockedError as exc:
+                status, reason = 'profile-locked', str(exc)
+                exit_code = EXIT_PROFILE_LOCKED
+            except KeyboardInterrupt:
+                status, reason = 'interrupted', 'stopped by user'
+            finally:
+                scraper.close()
+                archive.finish_run(run_id, status, reason,
+                                   media_new=scraper.media_new,
+                                   media_failed=scraper.media_failed)
+        if exit_code == EXIT_PROFILE_LOCKED:
+            print(f'{reason}. Close that browser window and re-run.', file=sys.stderr)
+            return exit_code
+        if exit_code:
+            print('Not logged in. Run:  python linkedin_exporter.py login',
+                  file=sys.stderr)
+            return exit_code
+        print(f'\nMedia stored: {scraper.media_new} | still failing: {scraper.media_failed}')
+    return 0
+
+
+def cmd_import(args):
+    with Archive(args.archive) as archive:
+        print(f'Importing {args.source} into {archive.db_path}')
+        import_archive(archive, args.source, source_label=args.label,
+                       media_status=args.media_status)
+    return 0
+
+
+def cmd_import_legacy(args):
+    with Archive(args.archive) as archive:
+        print(f'Importing {args.source} into {archive.db_path}')
+        import_legacy_export(archive, args.source, source_label=args.label)
+    return 0
+
+
+def cmd_import_media(args):
+    with Archive(args.archive) as archive:
+        print(f'Ingesting media from {args.source}')
+        index = import_media_folder(archive, args.source, source_label=args.label)
+        if args.link_from_site:
+            print(f'Linking via blog archive {args.link_from_site}')
+            link_site_archive(archive, args.link_from_site, index)
+        orphans = archive.conn.execute(
+            """SELECT COUNT(*) FROM media m WHERE m.source = ?
+                 AND NOT EXISTS (SELECT 1 FROM post_media WHERE media_id = m.id)""",
+            (args.label,)).fetchone()[0]
+        print(f'  {orphans} rescued file(s) remain unlinked to any post')
+    return 0
+
+
+def cmd_docs(args):
+    with Archive(args.archive) as archive:
+        target = Path(args.output) if args.output else archive.root / 'FORMAT.md'
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(archive_docs.generate(archive), encoding='utf-8')
+        print(f'Wrote {target}')
+    return 0
+
+
+def cmd_stats(args):
+    with Archive(args.archive) as archive:
+        stats = archive.stats()
+        print(f'Archive: {archive.db_path}')
+        print(f"  posts        {stats['posts']} ({stats['reposts']} reposts)")
+        print(f"  articles     {stats['articles']}")
+        print(f"  comments     {stats['comments']}")
+        print(f"  media        {stats['media_stored']} stored, "
+              f"{stats['media_expired']} expired, {stats['media_pending']} pending "
+              f"({stats['media_bytes'] / 1e6:.1f} MB)")
+        if stats['oldest']:
+            print(f"  range        {stats['oldest'][:10]} .. {stats['newest'][:10]}")
+        rows = archive.conn.execute(
+            'SELECT started_at, mode, status, posts_new, media_new FROM runs '
+            'ORDER BY id DESC LIMIT 5').fetchall()
+        if rows:
+            print('  recent runs:')
+            for row in rows:
+                print(f"    {row['started_at']}  {row['mode']:9} {row['status']:15} "
+                      f"+{row['posts_new'] or 0} posts, +{row['media_new'] or 0} media")
+    return 0
+
+
+def cmd_search(args):
+    with Archive(args.archive) as archive:
+        query = ' '.join(args.query)
+        rows = archive.conn.execute(
+            """SELECT p.posted_at, p.text FROM posts_fts f
+                 JOIN posts p ON p.urn = f.urn
+                WHERE posts_fts MATCH ? ORDER BY p.posted_at DESC LIMIT ?""",
+            (query, args.limit)).fetchall()
+        print(f'{len(rows)} post(s) matching {query!r}')
+        for row in rows:
+            print(f"  {(row['posted_at'] or '')[:10]}  {(row['text'] or '')[:100]}")
+        arts = archive.conn.execute(
+            """SELECT a.published_at, a.title FROM articles_fts f
+                 JOIN articles a ON a.url = f.url
+                WHERE articles_fts MATCH ? LIMIT ?""", (query, args.limit)).fetchall()
+        if arts:
+            print(f'{len(arts)} article(s):')
+            for row in arts:
+                print(f"  {row['published_at'] or '':10}  {row['title']}")
+    return 0
 
 
 def main():
-    """Main entry point."""
-    import argparse
+    parser = argparse.ArgumentParser(description='LinkedIn personal archive')
+    parser.add_argument('--archive', default=os.getenv('ARCHIVE_DIR', str(DEFAULT_ARCHIVE)),
+                        help='Archive directory (database + media store)')
+    subparsers = parser.add_subparsers(dest='command', required=True)
 
-    parser = argparse.ArgumentParser(description="Export LinkedIn posts with media")
-    parser.add_argument("--profile", help="LinkedIn profile URL (optional)")
-    parser.add_argument("--scrolls", type=int, default=50,
-                       help="Number of scrolls to load posts (default: 50). Use 100+ for thousands of posts.")
-    parser.add_argument("--email", help="LinkedIn email (optional)")
-    parser.add_argument("--password", help="LinkedIn password (optional)")
-    parser.add_argument("--output", default="exports",
-                       help="Output directory (default: exports)")
-    parser.add_argument("--save-raw-html", action="store_true",
-                       help="Save raw HTML for each post (increases file size)")
+    login = subparsers.add_parser('login', help='Log in once and store the session')
+    login.add_argument('--profile', help='Profile URL override')
+    login.set_defaults(func=cmd_login)
+
+    export = subparsers.add_parser('export', help='Scrape new posts into the archive')
+    export.add_argument('--since', type=parse_date, metavar='DATE',
+                        help='Only posts newer than DATE (default: catch up from newest held)')
+    export.add_argument('--all', action='store_true', help='No cutoff - walk the full history')
+    export.add_argument('--max-scrolls', type=int, help='Stop after N scrolls')
+    export.add_argument('--headless', action='store_true', help='Run without a visible window')
+    export.add_argument('--no-media', action='store_true', help='Record media URLs but skip downloads')
+    export.add_argument('--profile', help='Profile URL override')
+    export.set_defaults(func=cmd_export)
+
+    backfill = subparsers.add_parser(
+        'backfill', help='Re-visit old posts to recapture expired media')
+    backfill.add_argument('--limit', type=int, default=20,
+                          help='How many posts to re-visit (default: 20)')
+    backfill.add_argument('--headless', action='store_true')
+    backfill.add_argument('--profile', help='Profile URL override')
+    backfill.set_defaults(func=cmd_backfill)
+
+    imp = subparsers.add_parser('import-archive', help='Import a previously scraped archive')
+    imp.add_argument('source', help='Directory containing a _raw/ folder')
+    imp.add_argument('--label', default='archive-20260422', help='Source label recorded per row')
+    imp.add_argument('--media-status', default='expired', choices=['expired', 'pending'],
+                     help="'expired' if the stored URLs are dead (default)")
+    imp.set_defaults(func=cmd_import)
+
+    legacy = subparsers.add_parser(
+        'import-export', help="Import an older post_NNNN/post.json export of this tool")
+    legacy.add_argument('source', help='Directory containing post_0001/ ... folders')
+    legacy.add_argument('--label', default=None)
+    legacy.set_defaults(func=cmd_import_legacy)
+
+    media = subparsers.add_parser(
+        'import-media', help='Preserve a folder of media files from a lost export')
+    media.add_argument('source', help='Directory of image_*/video_* files')
+    media.add_argument('--label', default='media-rescue')
+    media.add_argument('--link-from-site', metavar='DIR',
+                       help='Generated blog archive (*.html) used to map files to posts')
+    media.set_defaults(func=cmd_import_media)
+
+    docs = subparsers.add_parser(
+        'docs', help='Write a format reference for other projects to consume')
+    docs.add_argument('--output', metavar='PATH',
+                      help='Where to write it (default: <archive>/FORMAT.md)')
+    docs.set_defaults(func=cmd_docs)
+
+    stats = subparsers.add_parser('stats', help='Show archive contents')
+    stats.set_defaults(func=cmd_stats)
+
+    search = subparsers.add_parser('search', help='Full-text search the archive')
+    search.add_argument('query', nargs='+')
+    search.add_argument('--limit', type=int, default=20)
+    search.set_defaults(func=cmd_search)
 
     args = parser.parse_args()
-
-    exporter = LinkedInExporter(
-        output_dir=args.output,
-        save_raw_html=args.save_raw_html
-    )
-    exporter.export(
-        profile_url=args.profile,
-        num_scrolls=args.scrolls,
-        email=args.email,
-        password=args.password
-    )
+    sys.exit(args.func(args))
 
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     main()
