@@ -1,5 +1,7 @@
 # LinkedIn Personal Archive
 
+[![Support me on Patreon](https://img.shields.io/badge/Patreon-Support%20my%20work-FF424D?style=flat&logo=patreon&logoColor=white)](https://www.patreon.com/AndersBjarby)
+
 Scrapes your own LinkedIn posts into a **SQLite database** (text and metadata)
 plus a **content-addressed media store** on disk (images and video). Built to be
 run daily: each run walks back only as far as the newest post it already holds,
